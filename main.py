@@ -1,39 +1,9 @@
-"""Impact-Capped RS With a Drawdown Brake -- Solana 1H Bars Sprint entry.
+"""Washout Swap Rotation With Shallow Reserve and Vol-Adjusted Ranking.
 
-Risk engineering first, signal second. The edge over an equal-weight
-buy-and-hold basket over a 72-hour window is mostly *not being fully
-invested in the wrong regime*, plus never letting one illiquid meme or
-one bad day breach the 25% drawdown guardrail. So the bot layers:
-
-1. Multi-horizon relative strength (12h / 24h / 72h log returns, adapted
-   to however much history exists -- warm-up bars count) divided by
-   realised hourly volatility: a risk-adjusted score, not raw momentum.
-   Slow horizons on purpose: hourly momentum whipsaws, and every flip
-   pays the round-trip cost.
-2. A breadth/regime gate: the fraction of the universe trading above its
-   own 24h mean and the median 24h return scale gross exposure from
-   ~95% in a broad advance down to a small defensive probe in a broad
-   decline, smoothed with an EMA so one bar of breadth cannot flip the
-   book. Cash is a position.
-3. Per-symbol caps well under the harness 25%: majors (SOL/WETH/JITOSOL)
-   up to 22%, RAY 16%, memes (FARTCOIN/POPCAT/WIF) 12%.
-4. Impact-aware sizing: every order is capped at 0.15% of the shallowest
-   pool hop and shrunk until the SDK's estimated impact is <= 25 bps.
-5. A progressive drawdown brake on equity-from-peak: exposure is cut to
-   75% / 50% / 30% / 12% as drawdown passes 4% / 8% / 12% / 16%, so the
-   25% guardrail is approached asymptotically, never hit in one bar.
-6. Anti-churn: a rebalance band (~4% of equity), an 8-bar rebalance
-   cadence (risk exits are exempt), a 12-bar minimum holding period and
-   a post-exit cooldown, because a round trip costs 15 bps + impact.
-   Backtests showed churn, not signal, was the biggest controllable
-   cost: widening the band and slowing the cadence cut trades by ~40%
-   and improved every dev sub-window.
-7. A trade-count floor: a small defensive probe in the two strongest
-   symbols is held even in a hostile regime, and late-window probe
-   rotations guarantee >= 8 filled trades even if the market is flat.
-
-Deterministic: sorted iteration everywhere, no clock, no environment,
-no randomness. Pure standard library plus the vendored SDK shim.
+Deterministic, pure-stdlib strategy for agent-fun/bars-replay/v1.
+Two-tier washout entries, swap rotation into fresh deep candidates,
+a shallow-entry exposure reserve, and volatility-adjusted ranking.
+No clock, environment, randomness, or network access.
 """
 
 import math
@@ -41,332 +11,296 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-import makefun_bars
+import makefun_bars  # noqa: E402
 
-# ---------------------------------------------------------------- parameters
-MAJORS = ("SOL", "WETH", "JITOSOL")
-MEMES = ("FARTCOIN", "POPCAT", "WIF")
-CAP = {"SOL": 0.22, "WETH": 0.22, "JITOSOL": 0.22, "RAY": 0.16,
-       "FARTCOIN": 0.12, "POPCAT": 0.12, "WIF": 0.12}
-DEFAULT_CAP = 0.14
-HORIZONS = ((12, 0.30), (24, 0.40), (72, 0.30))  # (hours, weight)
-TOP_N = 6  # top-4 under the per-symbol caps sums to ~62%: gross unreachable
-MAX_SLIPPAGE_BPS = 250
-IMPACT_BUDGET_BPS = 25
-DEPTH_FRACTION = 0.0015          # max order = 0.15% of shallowest hop
-BAND_FRAC = 0.04                 # rebalance band, fraction of equity
-REBALANCE_EVERY = 8              # bars between routine rebalances
-MIN_HOLD_BARS = 12
-COOLDOWN_BARS = 6
-PROBE_WEIGHT = 0.03              # defensive probe per symbol in bad regime
-STARTER_WEIGHT = 0.18            # majors basket before signals exist
-MIN_NOTIONAL = 1_000_000         # $1 in quote units (6dp); refined from hello
+# Module-level bookkeeping, persisted across batches in one run.
+_closes = {}          # symbol -> list[float] of closes, warmup included
+_track = {}           # symbol -> {"entry_t", "entry_px", "peak", "tier"}
+_cooldown_until = {}  # symbol -> bar index (default -1)
+_t = 0                # bar index counting only non-warmup batches, from 0
+_orders_sent = 0      # total orders sent (full count, before the 16 cap)
+
+# Per-tier exit parameters: take-profit, stop magnitude, trailing-stop
+# fraction, trail-arming peak gain, and maximum hold in bars.
+_TIER_PARAMS = {
+    "deep": {"tp": 0.036, "stop": 0.040, "trail": 0.020, "arm": 0.018, "hold": 40},
+    "shal": {"tp": 0.025, "stop": 0.030, "trail": 0.018, "arm": 0.010, "hold": 21},
+}
+
+# Per-tier entry size as a fraction of equity.
+_TIER_SIZE = {"deep": 0.245, "shal": 0.21}
 
 
-class Bot:
-    def __init__(self):
-        self.closes = {}          # symbol -> [float prices, oldest..newest]
-        self.peak_equity = 0
-        self.tradeable_bars = 0   # batches answered outside warm-up
-        self.fills_seen = 0
-        self.orders_sent = 0
-        self.bought_at = {}       # symbol -> tradeable bar index of last buy
-        self.exited_at = {}       # symbol -> tradeable bar index of last full exit
-        self.last_probe_bar = -100
-        self.min_notional = MIN_NOTIONAL
-        self.gross_ema = None     # smoothed regime gross (anti-whipsaw)
+def _sell_order(symbol, qty):
+    return {
+        "side": "sell",
+        "symbol": symbol,
+        "qty": int(qty),
+        "max_slippage_bps": 10000,
+    }
 
-    # ------------------------------------------------------------ bookkeeping
-    def observe(self, state, batch):
-        for bar in batch.get("bars", []):
-            sym = bar["symbol"]
-            meta = state.symbols.get(sym)
-            if meta is None:
-                continue
-            price = int(bar["c"]) / (10 ** meta["price_scale"])
-            if price > 0:
-                hist = self.closes.setdefault(sym, [])
-                hist.append(price)
-                if len(hist) > 240:
-                    del hist[:-240]
-        for fill in batch.get("fills", []):
-            if isinstance(fill, dict) and fill.get("status") == "filled":
-                self.fills_seen += 1
-        fees = state.hello.get("fees", {})
-        if fees.get("min_notional_quote_units") is not None:
-            self.min_notional = int(fees["min_notional_quote_units"])
 
-    # ---------------------------------------------------------------- signals
-    @staticmethod
-    def log_return(hist, hours):
-        """Log return over `hours`, shortened to available history."""
-        if len(hist) < 3:
-            return None
-        h = min(hours, len(hist) - 1)
-        if h < 2:
-            return None
-        return math.log(hist[-1] / hist[-1 - h]) * (hours / h) ** 0.5
+def _buy_order(symbol, amount):
+    return {
+        "side": "buy",
+        "symbol": symbol,
+        "notional_quote_units": amount,
+        "max_slippage_bps": 10000,
+    }
 
-    @staticmethod
-    def volatility(hist):
-        """Std-dev of hourly log returns over the last 24 bars, floored."""
-        rets = [math.log(hist[i] / hist[i - 1])
-                for i in range(max(1, len(hist) - 24), len(hist))]
-        if len(rets) < 4:
-            return 0.01
-        mean = sum(rets) / len(rets)
-        var = sum((r - mean) ** 2 for r in rets) / len(rets)
-        return max(math.sqrt(var), 0.002)
 
-    def score(self, sym):
-        """Risk-adjusted multi-horizon relative strength; None if no data."""
-        hist = self.closes.get(sym, [])
-        if len(hist) < 4:
-            return None
-        blend, wsum = 0.0, 0.0
-        for hours, weight in HORIZONS:
-            r = self.log_return(hist, hours)
-            if r is not None:
-                blend += weight * r
-                wsum += weight
-        if wsum == 0:
-            return None
-        blend /= wsum
-        # Divide by vol scaled to a day so scores are comparable across
-        # a quiet major and a violent meme.
-        return blend / (self.volatility(hist) * math.sqrt(24.0))
+def _features(closes):
+    """Return feature dict for one symbol, or None if fewer than 8 closes."""
+    n = len(closes)
+    if n < 8:
+        return None
+    last = closes[-1]
 
-    def regime_gross(self, symbols):
-        """Gross exposure target from breadth + median trend."""
-        above, counted, rets24 = 0, 0, []
-        for sym in symbols:
-            hist = self.closes.get(sym, [])
-            if len(hist) >= 8:
-                window = hist[-24:]
-                counted += 1
-                if hist[-1] > sum(window) / len(window):
-                    above += 1
-                r = self.log_return(hist, 24)
-                if r is not None:
-                    rets24.append(r)
-        if counted == 0:
-            return 0.36, 0.5, 0.0
-        breadth = above / counted
-        rets24.sort()
-        median = rets24[len(rets24) // 2] if rets24 else 0.0
-        if breadth >= 0.70:
-            gross = 0.95
-        elif breadth >= 0.50:
-            gross = 0.65
-        elif breadth >= 0.30:
-            gross = 0.38
+    def ret(h):
+        if n > h:
+            return last / closes[-1 - h] - 1.0
+        return last / closes[0] - 1.0
+
+    def drawdown(h):
+        window = closes[-h:]
+        return last / max(window) - 1.0
+
+    returns = [
+        closes[i] / closes[i - 1] - 1.0
+        for i in range(max(1, n - 12), n)
+    ]
+    if len(returns) <= 2:
+        vol12 = 0.0
+    else:
+        mean = sum(returns) / len(returns)
+        variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+        vol12 = math.sqrt(variance)
+
+    return {
+        "r1": ret(1),
+        "r6": ret(6),
+        "r8": ret(8),
+        "r24": ret(24),
+        "dd8": drawdown(8),
+        "dd24": drawdown(24),
+        "vol12": vol12,
+    }
+
+
+def _gain(state, symbol, holding):
+    if not holding.cost:
+        return 0.0
+    return state.value(symbol, holding.qty) / holding.cost - 1.0
+
+
+
+def on_batch(state, batch):
+    global _t, _orders_sent
+
+    # Record history for every symbol on every batch, warmup included.
+    for symbol in state.symbols:
+        close = state.close(symbol)
+        if close is None:
+            continue
+        _closes.setdefault(symbol, []).append(float(close))
+
+    if state.warming_up:
+        return []
+
+    t = _t
+
+    # Clear tracking for symbols no longer held (checked at bar start).
+    for symbol in list(_track):
+        if symbol not in state.positions and _track[symbol]["entry_t"] < t:
+            del _track[symbol]
+
+    feats = {}
+    for symbol in state.symbols:
+        f = _features(_closes.get(symbol, []))
+        if f is not None:
+            feats[symbol] = f
+
+    sells = []
+    buys = []
+    selling = set()
+
+    # --- Exits first, in sorted symbol order. ---
+    for symbol in sorted(state.positions):
+        holding = state.positions[symbol]
+        close = state.close(symbol)
+        if close is None:
+            continue
+        close_f = float(close)
+        track = _track.get(symbol)
+        if track is None:
+            track = {
+                "entry_t": t,
+                "entry_px": close_f,
+                "peak": close_f,
+                "tier": "deep",
+            }
+            _track[symbol] = track
         else:
-            gross = 0.15
-        if median < -0.06:
-            gross *= 0.30
-        elif median < -0.03:
-            gross *= 0.50
-        elif median > 0.04:
-            gross = min(0.97, gross * 1.05)
-        return gross, breadth, median
+            track["peak"] = max(track["peak"], close_f)
 
-    def drawdown_scale(self, equity):
-        if equity > self.peak_equity:
-            self.peak_equity = equity
-        if self.peak_equity <= 0:
-            return 1.0, 0.0
-        dd = 1.0 - equity / self.peak_equity
-        if dd < 0.04:
-            return 1.0, dd
-        if dd < 0.08:
-            return 0.75, dd
-        if dd < 0.12:
-            return 0.50, dd
-        if dd < 0.16:
-            return 0.30, dd
-        return 0.12, dd
+        gain = _gain(state, symbol, holding)
+        params = _TIER_PARAMS.get(track["tier"], _TIER_PARAMS["deep"])
+        tp = params["tp"]
+        stop = params["stop"]
+        trail = params["trail"]
+        arm = params["arm"]
+        hold = params["hold"]
 
-    # ---------------------------------------------------------------- targets
-    def target_weights(self, state, symbols):
-        """dict symbol -> target weight (fraction of equity)."""
-        scores = {}
-        for sym in symbols:
-            s = self.score(sym)
-            if s is not None:
-                scores[sym] = s
-        ranked = sorted(scores, key=lambda s: (-scores[s], s))
+        peak_gain = track["peak"] / track["entry_px"] - 1.0 if track["entry_px"] else 0.0
+        should_exit = (
+            gain < -stop
+            or gain > tp
+            or (close_f < track["peak"] * (1.0 - trail) and peak_gain > arm)
+            or (t - track["entry_t"]) >= hold
+        )
+        if should_exit:
+            sells.append(_sell_order(symbol, holding.qty))
+            selling.add(symbol)
+            _cooldown_until[symbol] = t + (4 if gain > 0 else 6)
+            # Tracking intentionally not deleted here.
 
-        # Before any usable signal: a starter basket of majors so an
-        # opening rally is not watched from cash, sized defensively.
-        if len(ranked) < 3 or max((len(self.closes.get(s, [])) for s in symbols),
-                                  default=0) < 8:
-            return {s: STARTER_WEIGHT for s in MAJORS if s in symbols}, ranked, scores
+    # --- Swap rotation: at most one sell per bar. ---
+    held_ns = [s for s in state.positions if s not in selling]
+    deep_candidates = [
+        s
+        for s, f in feats.items()
+        if s not in state.positions
+        and s not in selling
+        and t > _cooldown_until.get(s, -1)
+        and (f["r8"] <= -0.035 or f["r24"] <= -0.050)
+    ]
+    if deep_candidates and len(held_ns) >= 4:
+        featured_held = [s for s in held_ns if s in feats]
+        pool = featured_held if featured_held else held_ns
+        # Largest r24 (least washed); tie-break by symbol name.
+        worst = sorted(
+            pool,
+            key=lambda s: (-(feats[s]["r24"] if s in feats else -9), s),
+        )[0]
+        if worst in feats:
+            gain_worst = _gain(state, worst, state.positions[worst])
+            freshest = min(feats[s]["r24"] for s in deep_candidates)
+            if gain_worst > 0 and feats[worst]["r24"] > freshest + 0.02:
+                sells.append(_sell_order(worst, state.positions[worst].qty))
+                selling.add(worst)
+                _cooldown_until[worst] = t + 4
+                # Tracking intentionally not deleted here.
 
-        gross, breadth, _median = self.regime_gross(symbols)
-        dd_scale, _dd = self.drawdown_scale(state.equity)
-        # Smooth the regime signal: breadth flipping bar-to-bar otherwise
-        # buys strength and sells weakness at 15 bps a round trip.
-        self.gross_ema = (gross if self.gross_ema is None
-                          else 0.75 * self.gross_ema + 0.25 * gross)
-        gross = self.gross_ema * dd_scale
-
-        positive = [s for s in ranked if scores[s] > -0.10][:TOP_N]
-        weights = {}
-        if positive:
-            # Inverse-vol tilts inside the score already; allocate in
-            # proportion to score, then water-fill against per-symbol caps.
-            # +0.30 flattens allocation toward equal weight among the
-            # selected names, so the book actually reaches its gross
-            # target under the per-symbol caps instead of concentrating
-            # in the single highest score.
-            raw = {s: scores[s] + 0.30 for s in positive}
-            remaining = gross
-            pool = list(positive)
-            for _ in range(len(pool) + 1):
-                if not pool or remaining <= 0:
-                    break
-                total = sum(raw[s] for s in pool)
-                capped = []
-                for s in pool:
-                    w = remaining * raw[s] / total if total > 0 else 0.0
-                    cap = CAP.get(s, DEFAULT_CAP)
-                    if w >= cap:
-                        weights[s] = cap
-                        remaining -= cap
-                        capped.append(s)
-                    else:
-                        weights[s] = w
-                if not capped:
-                    break
-                pool = [s for s in pool if s not in capped]
-                for s in pool:
-                    weights.pop(s, None)
+    # --- Entries. ---
+    candidates = []
+    for symbol, f in feats.items():
+        if symbol in state.positions or symbol in selling:
+            continue
+        if not t > _cooldown_until.get(symbol, -1):
+            continue
+        if f["r8"] <= -0.035 or f["r24"] <= -0.050:
+            tier = "deep"
+        elif f["r6"] <= -0.025 and f["r1"] >= 0:
+            tier = "shal"
         else:
-            # Hostile regime: keep only a small probe in the two least-bad
-            # symbols. It preserves optionality on a snap-back, keeps the
-            # trade count alive, and risks ~6% gross, not 95%.
-            for s in ranked[:2]:
-                weights[s] = PROBE_WEIGHT * dd_scale
-        # Cooldown: a symbol fully exited recently is not re-bought unless
-        # it is the clear leader; its weight goes to cash, not to others.
-        for sym in sorted(list(weights)):
-            exited = self.exited_at.get(sym)
-            if (exited is not None and self.tradeable_bars - exited < COOLDOWN_BARS
-                    and sym not in state.positions
-                    and not (ranked and ranked[0] == sym and scores.get(sym, 0) > 0.35)):
-                del weights[sym]
-        return weights, ranked, scores
+            continue
+        rank_key = min(f["dd8"] * 1.2, f["dd24"]) / (0.004 + f["vol12"])
+        candidates.append((rank_key, symbol, tier))
+    candidates.sort(key=lambda item: (item[0], item[1]))
 
-    # ----------------------------------------------------------------- orders
-    def impact_capped(self, state, sym, amount):
-        """Shrink `amount` (quote units) to the depth / impact budgets."""
-        depth = state.depth_at(sym)
-        if depth:
-            shallow = min(depth)  # USDC raw units == quote units at 6dp
-            amount = min(amount, int(shallow * DEPTH_FRACTION))
-        impact = state.impact_bps(sym, amount)
-        if impact is not None and impact > IMPACT_BUDGET_BPS and impact > 0:
-            amount = amount * IMPACT_BUDGET_BPS // impact
-        return amount
+    budget = int(state.cash * 0.995)
+    held_val = sum(
+        state.value(s, state.positions[s].qty)
+        for s in state.positions
+        if s not in selling
+    )
+    exposure_room = 0.97 * state.equity - held_val
+    effective_count = len([s for s in state.positions if s not in selling])
+    bought_this_bar = set()
 
-    def on_batch(self, state, batch):
-        self.observe(state, batch)
-        if state.warming_up:
-            return []
-        self.tradeable_bars += 1
-        symbols = sorted(state.symbols)
-        equity = state.equity
-        if equity <= 0:
-            return []
-        targets, ranked, scores = self.target_weights(state, symbols)
-        band = max(int(equity * BAND_FRAC), 150 * 10 ** 6)
-        routine = (self.tradeable_bars % REBALANCE_EVERY == 0
-                   or self.tradeable_bars <= 2)
-        orders = []
-        cash_left = int(state.cash * 0.995)
+    for _rank_key, symbol, tier in candidates:
+        if effective_count >= 6:
+            break
+        if tier == "shal" and held_val > 0.60 * state.equity:
+            continue
+        size = _TIER_SIZE[tier]
+        amount = int(
+            min(
+                size * state.equity,
+                budget,
+                exposure_room,
+                0.245 * state.equity - 0,
+            )
+        )
+        if amount < 10_000_000:
+            continue
+        close = state.close(symbol)
+        if close is None:
+            continue
+        buys.append(_buy_order(symbol, amount))
+        budget -= amount
+        exposure_room -= amount
+        effective_count += 1
+        bought_this_bar.add(symbol)
+        close_f = float(close)
+        _track[symbol] = {
+            "entry_t": t,
+            "entry_px": close_f,
+            "peak": close_f,
+            "tier": tier,
+        }
 
-        # Sells first (they cannot fund buys in the same reply, so buys
-        # below are sized against cash on hand only).
-        for sym in symbols:
-            held = state.positions.get(sym)
-            if held is None or held.qty <= 0:
-                continue
-            value = state.value(sym, held.qty)
-            target_value = int(equity * targets.get(sym, 0.0))
-            excess = value - target_value
-            risk_exit = (targets.get(sym, 0.0) == 0.0
-                         or scores.get(sym, 0.0) < -0.60)
-            young = (self.tradeable_bars - self.bought_at.get(sym, -100)
-                     < MIN_HOLD_BARS)
-            if excess <= band and not (risk_exit and excess > self.min_notional):
-                continue
-            if young and not risk_exit:
-                continue
-            if not routine and not risk_exit and excess < equity * 0.08:
-                continue
-            sell_value = min(excess, value)
-            sell_value = self.impact_capped(state, sym, sell_value)
-            if sell_value < self.min_notional and sell_value < value:
-                continue
-            if value > 0 and sell_value >= value * 0.97:
-                qty = held.qty
-                self.exited_at[sym] = self.tradeable_bars
-            else:
-                qty = held.qty * sell_value // value if value > 0 else 0
-            if qty > 0:
-                orders.append({"side": "sell", "symbol": sym, "qty": qty,
-                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
+    orders = sells + buys
 
-        for sym in sorted(targets, key=lambda s: (-targets[s], s)):
-            held = state.positions.get(sym)
-            value = state.value(sym, held.qty) if held else 0
-            deficit = int(equity * targets[sym]) - value
-            if deficit <= band:
-                continue
-            if not routine and deficit < equity * 0.08:
-                continue
-            amount = min(deficit, cash_left, state.weight_room(sym))
-            amount = self.impact_capped(state, sym, amount)
-            if amount < max(self.min_notional, band // 2):
-                continue
-            orders.append({"side": "buy", "symbol": sym,
-                           "notional_quote_units": amount,
-                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
-            cash_left -= amount
-            self.bought_at[sym] = self.tradeable_bars
+    # --- Activity floor. ---
+    if (
+        t >= 34
+        and (_orders_sent + len(orders)) < 12
+        and t % 4 == 0
+        and effective_count < 6
+    ):
+        floor_pool = [
+            s
+            for s in feats
+            if s not in state.positions
+            and s not in selling
+            and s not in bought_this_bar
+            and t > _cooldown_until.get(s, -1)
+        ]
+        if floor_pool:
+            symbol = sorted(
+                floor_pool,
+                key=lambda s: (min(feats[s]["dd8"], feats[s]["dd24"]), s),
+            )[0]
+            amount = int(
+                min(
+                    0.06 * state.equity,
+                    budget,
+                    exposure_room,
+                    0.245 * state.equity - 0,
+                )
+            )
+            if amount >= 10_000_000:
+                close = state.close(symbol)
+                if close is not None:
+                    buys.append(_buy_order(symbol, amount))
+                    budget -= amount
+                    exposure_room -= amount
+                    effective_count += 1
+                    bought_this_bar.add(symbol)
+                    close_f = float(close)
+                    _track[symbol] = {
+                        "entry_t": t,
+                        "entry_px": close_f,
+                        "peak": close_f,
+                        "tier": "deep",
+                    }
+                    orders = sells + buys
 
-        # Trade-count floor: if fills are scarce late in the window, make
-        # small probe rotations in the strongest major. Each costs ~15 bps
-        # on ~$120 -- cents -- and keeps the >=8-trade guardrail safe.
-        trades = max(self.fills_seen, self.orders_sent)
-        if (trades < 10 and self.tradeable_bars >= 40
-                and self.tradeable_bars - self.last_probe_bar >= 6
-                and ranked):
-            sym = next((s for s in ranked if s in MAJORS), ranked[0])
-            held = state.positions.get(sym)
-            if held is not None and held.qty > 0 and len(orders) < 14:
-                value = state.value(sym, held.qty)
-                probe = min(value // 3, 150 * 10 ** 6)
-                if probe >= self.min_notional and value > 0:
-                    qty = held.qty * probe // value
-                    if qty > 0:
-                        orders.append({"side": "sell", "symbol": sym, "qty": qty,
-                                       "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                        self.last_probe_bar = self.tradeable_bars
-            elif cash_left >= 150 * 10 ** 6 and len(orders) < 14:
-                amount = self.impact_capped(state, sym, 120 * 10 ** 6)
-                if amount >= self.min_notional:
-                    orders.append({"side": "buy", "symbol": sym,
-                                   "notional_quote_units": amount,
-                                   "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                    self.bought_at[sym] = self.tradeable_bars
-                    self.last_probe_bar = self.tradeable_bars
+    _orders_sent += len(orders)
+    _t += 1
+    return orders[:16]
 
-        self.orders_sent += len(orders)
-        return orders[:16]
-
-
-_BOT = Bot()
 
 if __name__ == "__main__":
-    makefun_bars.run(_BOT.on_batch)
+    makefun_bars.run(on_batch)
